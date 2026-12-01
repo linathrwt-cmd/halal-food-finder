@@ -518,6 +518,65 @@
   .leaflet-popup-content { font-family: 'Public Sans', sans-serif; font-size: 13px; }
   .leaflet-popup-content a { color: var(--sumac); font-weight: 600; }
 
+  /* ---------- Presence: check-in panel + "Currently visiting" ---------- */
+  .user-block { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+  .presence-link {
+    font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; letter-spacing: .04em;
+    color: var(--clay); cursor: pointer; background: none; border: 0; padding: 0;
+    max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .presence-link:hover { color: var(--basil); text-decoration: underline; }
+  .presence-link.active { color: var(--mint); font-weight: 600; }
+  .presence-panel {
+    display: none; position: absolute; top: calc(100% + 12px); right: 0; width: 300px; z-index: 40;
+    background: #fff; border: 1px solid var(--paper-line); border-radius: 6px;
+    box-shadow: 0 14px 34px rgba(31,61,43,0.14); padding: 18px;
+  }
+  .presence-panel.open { display: block; }
+  .presence-panel h3 { font-size: 17px; margin-bottom: 4px; }
+  .presence-panel .hint { font-size: 12px; color: var(--clay); margin-bottom: 14px; }
+  .presence-panel .field { margin-bottom: 12px; }
+  .presence-times { display: flex; gap: 10px; }
+  .presence-times .field { flex: 1; }
+  .presence-panel input[type="time"] {
+    width: 100%; font-family: 'Public Sans', sans-serif; font-size: 14px;
+    padding: 10px 12px; border: 1px solid var(--paper-line); border-radius: var(--radius);
+    background: #fff; color: var(--basil);
+  }
+  .presence-actions { display: flex; gap: 10px; margin-top: 14px; }
+  .presence-actions button {
+    flex: 1; font-family: 'Public Sans', sans-serif; font-weight: 600; font-size: 13px;
+    padding: 10px 12px; border-radius: var(--radius); cursor: pointer;
+    border: 1px solid var(--basil); background: var(--basil); color: var(--linen);
+  }
+  .presence-actions button.secondary { background: transparent; color: var(--sumac); border-color: var(--sumac); }
+  .presence-actions button:hover { opacity: .9; }
+
+  .visitors-wrap { display: none; align-items: center; gap: 12px; padding: 12px 0 2px; }
+  .visitors-wrap.has-visitors { display: flex; }
+  .visitors-label { font-family: 'IBM Plex Mono', monospace; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--clay); }
+  .avatar-stack { position: relative; display: inline-flex; align-items: center; cursor: default; outline: none; }
+  .avatar {
+    width: 30px; height: 30px; border-radius: 50%; border: 2px solid #fff;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600; color: var(--linen);
+    margin-left: -9px;
+  }
+  .avatar:first-child { margin-left: 0; }
+  .avatar.more { background: var(--linen-deep); color: var(--basil); border-color: #fff; }
+  .avatar-tooltip {
+    display: none; position: absolute; top: calc(100% + 8px); left: 0; z-index: 30;
+    min-width: 160px; max-height: 240px; overflow-y: auto;
+    background: var(--basil); color: var(--linen); border-radius: var(--radius);
+    padding: 10px 12px; font-size: 13px; box-shadow: 0 8px 20px rgba(31,61,43,0.25);
+  }
+  .avatar-tooltip div { padding: 3px 0; white-space: nowrap; }
+  .avatar-stack:hover .avatar-tooltip, .avatar-stack:focus .avatar-tooltip, .avatar-stack:focus-within .avatar-tooltip { display: block; }
+
+  @media (max-width: 560px) {
+    .presence-panel { position: fixed; top: 74px; left: 14px; right: 14px; width: auto; }
+  }
+
   @media (max-width: 560px) {
     .topbar, .wrap { padding-left: 18px; padding-right: 18px; }
     .stub { flex-wrap: wrap; }
@@ -823,6 +882,7 @@ function signOut() {
   loginError = "";
   pendingName = "";
   pendingEmail = "";
+  presence.options = null; presence.visit = null; presence.loaded = false;
   go("login");
 }
 
@@ -837,7 +897,12 @@ function renderTopbar() {
         <div class="brand-name">Halal Finder</div>
       </div>
       <div class="topbar-right">
-        <div class="user-chip" onclick="promptUsername()">${state.username}</div>
+        <div class="user-block">
+          <div class="user-chip" onclick="promptUsername()">${state.username}</div>
+          ${state.userId ? `
+            <button class="presence-link" id="presenceLink" onclick="togglePresencePanel(event)">${presenceLinkText()}</button>
+            ${presencePanelHtml()}` : ""}
+        </div>
         <div class="sign-out" onclick="signOut()">Sign out</div>
       </div>
     </div>`;
@@ -1125,6 +1190,7 @@ async function renderDetail() {
     : { voteType: null };
   const myVote = voteInfo.voteType;
   const comments = await api(`/api/places/${state.placeId}/comments`);
+  const visitors = await api(`/api/places/${state.placeId}/visitors`).catch(() => []);
 
   const conf = CONFIDENCE[p.confidence];
   const cat = CATEGORIES[p.category];
@@ -1142,6 +1208,8 @@ async function renderDetail() {
           </div>
           <div class="big-stamp ${conf.cls}">${conf.label}</div>
         </div>
+
+        <div class="visitors-wrap ${visitors.length ? 'has-visitors' : ''}" id="visitorsWrap">${visitorsInnerHtml(visitors)}</div>
 
         <div class="cert-divider"></div>
 
@@ -1386,6 +1454,203 @@ function promptUsername() {
 }
 
 /* ============================================================
+   PRESENCE — "Currently visiting"
+   Users check in to a place for a time window and (optionally) make
+   it visible to everyone. People only show up once their window has
+   started, and drop off automatically when it ends (server-side).
+   ============================================================ */
+const presence = { options: null, visit: null, loaded: false };
+const AVATAR_COLORS = ["#1F3D2B", "#3F7D58", "#2E6B8C", "#8C4B75", "#C1443C", "#8C7A6B", "#B07A06"];
+const MAX_AVATARS = 4;
+let visitorsTimer = null;
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+function hhmm(d) { return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
+
+function presenceLinkText() {
+  const v = presence.visit;
+  if (!v) return "📍 Check in";
+  const name = presence.options?.find(o => o.id === v.placeId)?.name || "a place";
+  const until = hhmm(new Date(v.endsAt));
+  const started = new Date(v.startsAt).getTime() <= Date.now();
+  return started ? `📍 At ${escapeHtml(name)} until ${until}` : `📍 ${escapeHtml(name)} from ${hhmm(new Date(v.startsAt))}`;
+}
+
+function presencePanelHtml() {
+  const now = new Date();
+  const later = new Date(now.getTime() + 60 * 60 * 1000);
+  return `
+    <div class="presence-panel" id="presencePanel" onclick="event.stopPropagation()">
+      <h3>Where are you going?</h3>
+      <div class="hint">Let others see you're there. You vanish automatically when your time frame ends.</div>
+      <div class="field"><label>Location</label>
+        <select id="pv_city" onchange="presenceCityChanged()"><option value="">Loading…</option></select></div>
+      <div class="field"><label>Place</label>
+        <select id="pv_place" disabled><option value="">Choose a location first</option></select></div>
+      <div class="presence-times">
+        <div class="field"><label>From</label><input type="time" id="pv_start" value="${hhmm(now)}"></div>
+        <div class="field"><label>Until</label><input type="time" id="pv_end" value="${hhmm(later)}"></div>
+      </div>
+      <div class="field checkbox-row"><input type="checkbox" id="pv_visible"><label for="pv_visible">Visible to all users</label></div>
+      <div class="presence-actions">
+        <button onclick="savePresence()">Save</button>
+        <button class="secondary" id="pv_cancel" style="display:none" onclick="clearPresence()">Check out</button>
+      </div>
+    </div>`;
+}
+
+async function loadMyVisit() {
+  if (!state.userId) return;
+  try {
+    const [opts, mine] = await Promise.all([
+      presence.options ? Promise.resolve(presence.options) : api("/api/places/options"),
+      api(`/api/presence/me?userId=${encodeURIComponent(state.userId)}`)
+    ]);
+    presence.options = opts;
+    presence.visit = mine.visit;
+    presence.loaded = true;
+    const link = document.getElementById("presenceLink");
+    if (link) { link.innerHTML = presenceLinkText(); link.classList.toggle("active", !!presence.visit); }
+  } catch (err) { /* non-critical: the link just stays on its default text */ }
+}
+
+async function togglePresencePanel(e) {
+  e.stopPropagation();
+  const panel = document.getElementById("presencePanel");
+  if (!panel) return;
+  const opening = !panel.classList.contains("open");
+  panel.classList.toggle("open", opening);
+  if (!opening) return;
+  await loadMyVisit();
+  fillPresenceForm();
+}
+
+function fillPresenceForm() {
+  const citySel = document.getElementById("pv_city");
+  if (!citySel || !presence.options) return;
+  const cities = [...new Set(presence.options.map(o => o.city))];
+  citySel.innerHTML = `<option value="">Select a location…</option>` +
+    cities.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+
+  const v = presence.visit;
+  if (v) {
+    const place = presence.options.find(o => o.id === v.placeId);
+    if (place) { citySel.value = place.city; presenceCityChanged(place.id); }
+    document.getElementById("pv_start").value = hhmm(new Date(v.startsAt));
+    document.getElementById("pv_end").value = hhmm(new Date(v.endsAt));
+    document.getElementById("pv_visible").checked = v.visible;
+  }
+  document.getElementById("pv_cancel").style.display = v ? "" : "none";
+}
+
+function presenceCityChanged(selectedId) {
+  const city = document.getElementById("pv_city").value;
+  const placeSel = document.getElementById("pv_place");
+  const inCity = (presence.options || []).filter(o => o.city === city);
+  placeSel.disabled = !city;
+  placeSel.innerHTML = city
+    ? `<option value="">Select a place…</option>` +
+      inCity.map(o => `<option value="${o.id}">${escapeHtml(o.name)} (${CATEGORIES[o.category]?.label.replace(/s$/, "") || o.category})</option>`).join("")
+    : `<option value="">Choose a location first</option>`;
+  if (typeof selectedId === "string") placeSel.value = selectedId;
+}
+
+async function savePresence() {
+  const placeId = document.getElementById("pv_place").value;
+  const startVal = document.getElementById("pv_start").value;
+  const endVal = document.getElementById("pv_end").value;
+  if (!placeId) { toast("Please pick a location and a place."); return; }
+  if (!startVal || !endVal) { toast("Please choose a time frame."); return; }
+
+  // Interpret the times as today in the user's own timezone. If "until" is
+  // not after "from" (e.g. 22:00 → 00:30) treat it as ending the next day.
+  const day = new Date();
+  const [sh, sm] = startVal.split(":").map(Number);
+  const [eh, em] = endVal.split(":").map(Number);
+  const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), sh, sm);
+  let end = new Date(day.getFullYear(), day.getMonth(), day.getDate(), eh, em);
+  if (end <= start) end = new Date(end.getTime() + 24 * 3600 * 1000);
+
+  try {
+    const res = await api("/api/presence", {
+      method: "PUT",
+      body: JSON.stringify({
+        userId: state.userId, placeId,
+        startsAt: start.toISOString(), endsAt: end.toISOString(),
+        visible: document.getElementById("pv_visible").checked
+      })
+    });
+    presence.visit = res.visit;
+    toast(res.visit.visible ? "You're checked in and visible to everyone." : "Saved — only you can see this.");
+    closePresencePanel();
+    document.getElementById("presenceLink").innerHTML = presenceLinkText();
+    document.getElementById("presenceLink").classList.add("active");
+    if (state.view === "detail") refreshVisitors();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function clearPresence() {
+  try {
+    await api("/api/presence", { method: "DELETE", body: JSON.stringify({ userId: state.userId }) });
+    presence.visit = null;
+    toast("Checked out.");
+    closePresencePanel();
+    const link = document.getElementById("presenceLink");
+    link.innerHTML = presenceLinkText();
+    link.classList.remove("active");
+    if (state.view === "detail") refreshVisitors();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function closePresencePanel() {
+  document.getElementById("presencePanel")?.classList.remove("open");
+}
+document.addEventListener("click", closePresencePanel);
+
+function avatarColor(userId) {
+  let h = 0;
+  for (const ch of String(userId)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+}
+
+function visitorsInnerHtml(visitors) {
+  if (!visitors.length) return "";
+  const shown = visitors.slice(0, MAX_AVATARS);
+  const extra = visitors.length - shown.length;
+  const circles = shown.map(v =>
+    `<span class="avatar" style="background:${avatarColor(v.userId)}">${escapeHtml(v.initials)}</span>`).join("");
+  const more = extra > 0 ? `<span class="avatar more">+${extra}</span>` : "";
+  const names = visitors.map(v => `<div>${escapeHtml(v.name)}</div>`).join("");
+  return `
+    <span class="visitors-label">Currently visiting:</span>
+    <span class="avatar-stack" tabindex="0" aria-label="${visitors.length} people currently visiting">
+      ${circles}${more}
+      <span class="avatar-tooltip">${names}</span>
+    </span>`;
+}
+
+async function refreshVisitors() {
+  const wrap = document.getElementById("visitorsWrap");
+  if (!wrap || state.view !== "detail") return;
+  try {
+    const visitors = await api(`/api/places/${state.placeId}/visitors`);
+    wrap.innerHTML = visitorsInnerHtml(visitors);
+    wrap.classList.toggle("has-visitors", visitors.length > 0);
+  } catch (err) { /* keep whatever is on screen */ }
+}
+
+// While a place page is open, re-check every minute so people appear when
+// their window starts and drop off when it ends, without a manual reload.
+function syncVisitorsPolling() {
+  clearInterval(visitorsTimer);
+  visitorsTimer = state.view === "detail" ? setInterval(refreshVisitors, 60000) : null;
+}
+
+/* ============================================================
    RENDER DISPATCH
    ============================================================ */
 async function buildView() {
@@ -1416,6 +1681,8 @@ async function render() {
     app.innerHTML = await buildView();
     if (state.view === "submit") updateCityOptions();
     if (state.view === "map") await initLeafletMap();
+    syncVisitorsPolling();
+    if (state.userId && !presence.loaded && !PRE_AUTH_VIEWS.includes(state.view)) loadMyVisit();
   } catch (err) {
     app.innerHTML = `${renderTopbar()}<div class="wrap"><div class="empty-state">Couldn't load this page: ${err.message}</div></div>`;
   }
