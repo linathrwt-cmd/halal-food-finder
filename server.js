@@ -78,6 +78,16 @@ app.get('/api/places/search', (req, res) => {
   res.json(rows.map(toPlaceJson));
 });
 
+// Slim list of every place (id, name, city, category) used to fill the
+// check-in dropdowns. Kept separate from /api/places so we don't ship
+// vote counts / notes just to populate a <select>.
+app.get('/api/places/options', (req, res) => {
+  const rows = db.prepare(
+    'SELECT id, name, city, category FROM places ORDER BY city COLLATE NOCASE, name COLLATE NOCASE'
+  ).all();
+  res.json(rows);
+});
+
 app.get('/api/places/map', (req, res) => {
   // Only places we've successfully resolved coordinates for can be pinned.
   const rows = db.prepare(
@@ -235,6 +245,101 @@ app.get('/api/places/:placeId/my-vote', (req, res) => {
   const { userId } = req.query;
   const vote = db.prepare('SELECT vote_type FROM votes WHERE place_id = ? AND user_id = ?').get(placeId, userId);
   res.json({ voteType: vote?.vote_type || null });
+});
+
+/* ------------------------------------------------------------------
+   "Currently visiting" presence
+   ------------------------------------------------------------------ */
+const MAX_VISIT_HOURS = 12;          // longest allowed window
+const MAX_VISIT_LEAD_HOURS = 24;     // can plan at most a day ahead
+
+function initialsOf(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  const first = Array.from(parts[0])[0];
+  const last = parts.length > 1 ? Array.from(parts[parts.length - 1])[0] : '';
+  return (first + last).toUpperCase();
+}
+
+function purgeExpiredVisits() {
+  db.prepare('DELETE FROM visits WHERE ends_at <= ?').run(new Date().toISOString());
+}
+
+function toVisitJson(v) {
+  if (!v) return null;
+  return {
+    placeId: v.place_id, startsAt: v.starts_at, endsAt: v.ends_at,
+    visible: !!v.is_visible
+  };
+}
+// New:
+// Who is at this place right now? Only visible check-ins whose window has
+// started and not yet ended. Exposes name + initials only (never email).
+app.get('/api/places/:placeId/visitors', (req, res) => {
+  const now = new Date().toISOString();
+  const rows = db.prepare(`
+    SELECT u.id, u.name FROM visits v
+    JOIN users u ON u.id = v.user_id
+    WHERE v.place_id = ? AND v.is_visible = 1 AND v.starts_at <= ? AND v.ends_at > ?
+    ORDER BY v.starts_at ASC
+  `).all(req.params.placeId, now, now);
+  res.json(rows.map(r => ({ userId: r.id, name: r.name, initials: initialsOf(r.name) })));
+});
+
+// The signed-in user's own current/upcoming check-in (if any).
+app.get('/api/presence/me', (req, res) => {
+  const { userId } = req.query;
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  purgeExpiredVisits();
+  const v = db.prepare('SELECT * FROM visits WHERE user_id = ?').get(userId);
+  res.json({ visit: toVisitJson(v) });
+});
+
+// Create or replace the user's check-in.
+app.put('/api/presence', (req, res) => {
+  const { userId, placeId, startsAt, endsAt, visible } = req.body;
+  if (!userId || !placeId || !startsAt || !endsAt) {
+    return res.status(400).json({ error: 'userId, placeId, startsAt and endsAt are required.' });
+  }
+  const start = Date.parse(startsAt);
+  const end = Date.parse(endsAt);
+  if (Number.isNaN(start) || Number.isNaN(end)) {
+    return res.status(400).json({ error: 'Invalid time frame.' });
+  }
+  const now = Date.now();
+  if (end <= start) return res.status(400).json({ error: 'The end time must be after the start time.' });
+  if (end <= now) return res.status(400).json({ error: 'That time frame is already over.' });
+  if (end - start > MAX_VISIT_HOURS * 3600 * 1000) {
+    return res.status(400).json({ error: `Time frame can be at most ${MAX_VISIT_HOURS} hours.` });
+  }
+  if (start - now > MAX_VISIT_LEAD_HOURS * 3600 * 1000) {
+    return res.status(400).json({ error: 'You can only plan up to 24 hours ahead.' });
+  }
+
+  const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  const place = db.prepare('SELECT id FROM places WHERE id = ?').get(placeId);
+  if (!place) return res.status(404).json({ error: 'Place not found.' });
+
+  purgeExpiredVisits();
+  db.prepare(`
+    INSERT INTO visits (user_id, place_id, starts_at, ends_at, is_visible)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      place_id = excluded.place_id, starts_at = excluded.starts_at,
+      ends_at = excluded.ends_at, is_visible = excluded.is_visible,
+      created_at = datetime('now')
+  `).run(userId, placeId, new Date(start).toISOString(), new Date(end).toISOString(), visible ? 1 : 0);
+
+  res.json({ visit: toVisitJson(db.prepare('SELECT * FROM visits WHERE user_id = ?').get(userId)) });
+});
+
+// Check out early / cancel.
+app.delete('/api/presence', (req, res) => {
+  const { userId } = req.body;
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  db.prepare('DELETE FROM visits WHERE user_id = ?').run(userId);
+  res.json({ deleted: true });
 });
 
 function toPlaceJson(p) {

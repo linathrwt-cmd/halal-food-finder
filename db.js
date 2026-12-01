@@ -82,6 +82,20 @@ db.exec(`
     FOREIGN KEY (place_id) REFERENCES places(id),
     FOREIGN KEY (user_id) REFERENCES users(id)
   );
+
+  -- "Currently visiting" presence. One row per user (their latest check-in
+  -- replaces the previous one). starts_at / ends_at are UTC ISO-8601 strings
+  -- so they compare correctly as plain text. Expired rows are simply ignored
+  -- by queries and purged opportunistically — no cron job needed.
+  CREATE TABLE IF NOT EXISTS visits (
+    user_id TEXT PRIMARY KEY,
+    place_id TEXT NOT NULL,
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    is_visible INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_visits_place ON visits(place_id, starts_at, ends_at);
 `);
  
 // Safe migration for databases created before the `country` column existed.
@@ -161,4 +175,3 @@ try {
  
 db.dbPath = dbPath; // exposed so server.js can offer downloads/backups of the real file
 module.exports = db;
-
